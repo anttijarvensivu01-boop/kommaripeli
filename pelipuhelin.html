@@ -1,0 +1,425 @@
+<!doctype html>
+<html lang="fi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Väistä lippuja (mobiili)</title>
+  <style>
+    :root { color-scheme: dark; }
+    html, body { height: 100%; }
+    body{
+      margin:0;
+      background:#0b0f14;
+      color:#e7eef7;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+      overscroll-behavior: none;
+      touch-action: none; /* estää selaimen eleitä pelialueella */
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    .wrap{
+      height:100%;
+      display:flex;
+      flex-direction:column;
+      padding: max(10px, env(safe-area-inset-top)) 12px max(12px, env(safe-area-inset-bottom));
+      box-sizing:border-box;
+      gap:10px;
+      max-width: 980px;
+      margin: 0 auto;
+    }
+    .hud{
+      display:flex;
+      justify-content:space-between;
+      align-items:center;
+      gap:10px;
+      flex-wrap:wrap;
+      opacity:.95;
+    }
+    .pill{
+      padding: 8px 10px;
+      border-radius:999px;
+      background: rgba(255,255,255,.06);
+      border: 1px solid rgba(255,255,255,.08);
+      font-size: 14px;
+    }
+    .btnrow{
+      display:flex; gap:8px; align-items:center;
+    }
+    button{
+      cursor:pointer;
+      padding:10px 12px;
+      border-radius:12px;
+      border: 1px solid rgba(255,255,255,.14);
+      background: rgba(255,255,255,.06);
+      color:#e7eef7;
+      font-weight:600;
+    }
+    button:active{ transform: scale(0.98); }
+    canvas{
+      width:100%;
+      flex:1;
+      border-radius:16px;
+      background: linear-gradient(180deg, #0f1622, #0b0f14);
+      border: 1px solid rgba(255,255,255,.08);
+      box-shadow: 0 10px 30px rgba(0,0,0,.45);
+      display:block;
+    }
+
+    /* Virtuaalinen joystick */
+    .stick{
+      position: fixed;
+      left: 18px;
+      bottom: calc(18px + env(safe-area-inset-bottom));
+      width: 150px;
+      height: 150px;
+      border-radius: 999px;
+      background: rgba(255,255,255,.05);
+      border: 1px solid rgba(255,255,255,.10);
+      backdrop-filter: blur(6px);
+      -webkit-backdrop-filter: blur(6px);
+      touch-action: none;
+    }
+    .knob{
+      position:absolute;
+      left:50%;
+      top:50%;
+      width:70px;
+      height:70px;
+      transform: translate(-50%, -50%);
+      border-radius:999px;
+      background: rgba(255,255,255,.10);
+      border: 1px solid rgba(255,255,255,.16);
+    }
+    .hint{
+      position: fixed;
+      right: 18px;
+      bottom: calc(18px + env(safe-area-inset-bottom));
+      padding: 10px 12px;
+      border-radius: 14px;
+      background: rgba(255,255,255,.06);
+      border: 1px solid rgba(255,255,255,.10);
+      font-size: 13px;
+      opacity: .85;
+      max-width: 45vw;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hud">
+      <div class="pill">Ohjaus: joystick (puhelin) / nuolet-WASD (PC)</div>
+      <div class="pill">Pisteet: <span id="score">0</span> • Paras: <span id="best">0</span></div>
+      <div class="btnrow">
+        <button id="restart">Uudestaan</button>
+        <button id="pause">Tauko</button>
+      </div>
+    </div>
+
+    <canvas id="game" width="900" height="520" aria-label="Väistelypeli"></canvas>
+  </div>
+
+  <div class="stick" id="stick" aria-label="Joystick">
+    <div class="knob" id="knob"></div>
+  </div>
+  <div class="hint">Vinkki: pidä sormi joystickissa ja liu’uta. Osuma = game over.</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById("game");
+  const ctx = canvas.getContext("2d");
+
+  const scoreEl = document.getElementById("score");
+  const bestEl  = document.getElementById("best");
+  const restartBtn = document.getElementById("restart");
+  const pauseBtn   = document.getElementById("pause");
+
+  const stick = document.getElementById("stick");
+  const knob  = document.getElementById("knob");
+
+  // Sirppi & vasara -lippu (SVG -> data URI)
+  const flagImg = new Image();
+  flagImg.src = "data:image/svg+xml;utf8," + encodeURIComponent(`
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 200">
+  <rect width="320" height="200" fill="#d40000"/>
+  <path d="M88 20 L95 40 L116 40 L99 52 L105 72 L88 60 L71 72 L77 52 L60 40 L81 40 Z"
+        fill="#ffd54a"/>
+  <path d="M130 60
+           C95 80, 95 135, 140 150
+           C125 140, 120 120, 126 102
+           C132 84, 145 72, 162 66
+           C150 58, 140 56, 130 60 Z"
+        fill="#ffd54a"/>
+  <g fill="#ffd54a">
+    <rect x="150" y="82" width="78" height="26" rx="4"/>
+    <rect x="182" y="98" width="16" height="70" rx="4" transform="rotate(-20 190 98)"/>
+    <rect x="152" y="86" width="20" height="18" rx="3"/>
+  </g>
+</svg>
+  `);
+
+  // Asetukset
+  const clamp = (v,a,b)=>Math.max(a,Math.min(b,v));
+  const rand = (a,b)=>a+Math.random()*(b-a);
+
+  // Canvas skaalautuu -> pidetään sisäinen resoluutio järkevänä
+  function resizeCanvasToDisplaySize() {
+    const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.round(rect.width * dpr);
+    const h = Math.round(rect.height * dpr);
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+  }
+
+  // Näppäimet PC:lle
+  const keys = new Set();
+  window.addEventListener("keydown", (e)=>{
+    const k = e.key.toLowerCase();
+    keys.add(k);
+    if (k === "r") reset();
+    if (k === "p") togglePause();
+    if (["arrowup","arrowdown","arrowleft","arrowright"," "].includes(e.key)) e.preventDefault();
+  }, {passive:false});
+  window.addEventListener("keyup", (e)=>keys.delete(e.key.toLowerCase()));
+
+  restartBtn.addEventListener("click", reset);
+  pauseBtn.addEventListener("click", togglePause);
+
+  // Joystick-tila (arvot -1..1)
+  let joyX = 0, joyY = 0;
+  let dragging = false;
+  let stickRect = null;
+
+  function updateStickRect() { stickRect = stick.getBoundingClientRect(); }
+  window.addEventListener("resize", updateStickRect);
+
+  function setKnob(nx, ny) {
+    const max = 52; // px
+    knob.style.transform = `translate(calc(-50% + ${nx*max}px), calc(-50% + ${ny*max}px))`;
+  }
+
+  function pointerToJoy(clientX, clientY) {
+    if (!stickRect) updateStickRect();
+    const cx = stickRect.left + stickRect.width/2;
+    const cy = stickRect.top  + stickRect.height/2;
+    const dx = clientX - cx;
+    const dy = clientY - cy;
+    const max = stickRect.width * 0.32;
+    const len = Math.hypot(dx, dy) || 1;
+    const scale = Math.min(1, max / len);
+    const nx = (dx * scale) / max;
+    const ny = (dy * scale) / max;
+    joyX = clamp(nx, -1, 1);
+    joyY = clamp(ny, -1, 1);
+    setKnob(joyX, joyY);
+  }
+
+  stick.addEventListener("pointerdown", (e)=>{
+    dragging = true;
+    stick.setPointerCapture(e.pointerId);
+    pointerToJoy(e.clientX, e.clientY);
+  });
+  stick.addEventListener("pointermove", (e)=>{
+    if (!dragging) return;
+    pointerToJoy(e.clientX, e.clientY);
+  });
+  stick.addEventListener("pointerup", ()=>{
+    dragging = false;
+    joyX = 0; joyY = 0;
+    setKnob(0,0);
+  });
+  stick.addEventListener("pointercancel", ()=>{
+    dragging = false;
+    joyX = 0; joyY = 0;
+    setKnob(0,0);
+  });
+
+  // Pelitila
+  let player, hazards, t, score, best, dead, spawnTimer, difficulty, paused;
+
+  best = Number(localStorage.getItem("dodge_best_mobile") || 0);
+  bestEl.textContent = String(best);
+
+  function reset() {
+    resizeCanvasToDisplaySize();
+    const W = canvas.width, H = canvas.height;
+    player = { x: W*0.5, y: H*0.78, r: 18 * (W/900), speed: 340 * (W/900) };
+    hazards = [];
+    t = 0;
+    score = 0;
+    dead = false;
+    paused = false;
+    spawnTimer = 0;
+    difficulty = 1;
+    scoreEl.textContent = "0";
+    pauseBtn.textContent = "Tauko";
+  }
+
+  function togglePause() {
+    if (dead) return;
+    paused = !paused;
+    pauseBtn.textContent = paused ? "Jatka" : "Tauko";
+  }
+
+  function spawnHazard() {
+    const W = canvas.width, H = canvas.height;
+    const size = rand(28, 42) * (W/900) + difficulty * 1.0;
+    const speed = (rand(150, 240) + difficulty * 12) * (W/900);
+    hazards.push({
+      x: rand(size, W - size),
+      y: -size - 40,
+      r: size * 0.55,
+      size,
+      speed,
+      wobble: rand(0.6, 1.3),
+      phase: rand(0, Math.PI * 2),
+    });
+  }
+
+  function circleHit(ax, ay, ar, bx, by, br) {
+    const dx = ax - bx, dy = ay - by;
+    return (dx*dx + dy*dy) <= (ar + br) * (ar + br);
+  }
+
+  function getInputVector() {
+    // Mobiili: joystick
+    let vx = joyX;
+    let vy = joyY;
+
+    // PC: näppäimet (lisätään joystickin päälle)
+    if (keys.has("arrowleft") || keys.has("a")) vx -= 1;
+    if (keys.has("arrowright")|| keys.has("d")) vx += 1;
+    if (keys.has("arrowup")   || keys.has("w")) vy -= 1;
+    if (keys.has("arrowdown") || keys.has("s")) vy += 1;
+
+    // Normalisoi
+    const len = Math.hypot(vx, vy);
+    if (len > 1e-6) { vx /= Math.max(1, len); vy /= Math.max(1, len); }
+    return {vx, vy};
+  }
+
+  function update(dt) {
+    if (dead || paused) return;
+
+    const W = canvas.width, H = canvas.height;
+
+    t += dt;
+    difficulty = 1 + t / 8;
+
+    spawnTimer -= dt;
+    const spawnEvery = Math.max(0.22, 0.78 - (difficulty * 0.03));
+    if (spawnTimer <= 0) {
+      spawnHazard();
+      if (difficulty > 3 && Math.random() < 0.12) spawnHazard();
+      spawnTimer = spawnEvery;
+    }
+
+    const {vx, vy} = getInputVector();
+    player.x = clamp(player.x + vx * player.speed * dt, player.r, W - player.r);
+    player.y = clamp(player.y + vy * player.speed * dt, player.r, H - player.r);
+
+    for (const h of hazards) {
+      h.y += h.speed * dt;
+      h.x += Math.sin(t * h.wobble + h.phase) * 20 * dt;
+    }
+    hazards = hazards.filter(h => h.y < H + h.size + 80);
+
+    for (const h of hazards) {
+      if (circleHit(player.x, player.y, player.r, h.x, h.y, h.r)) {
+        dead = true;
+        best = Math.max(best, Math.floor(score));
+        localStorage.setItem("dodge_best_mobile", String(best));
+        bestEl.textContent = String(best);
+        break;
+      }
+    }
+
+    score += dt * 10 * (1 + difficulty * 0.15);
+    scoreEl.textContent = String(Math.floor(score));
+  }
+
+  function draw() {
+    resizeCanvasToDisplaySize();
+    const W = canvas.width, H = canvas.height;
+
+    ctx.clearRect(0,0,W,H);
+
+    // tähtipöly
+    ctx.fillStyle = "rgba(255,255,255,0.9)";
+    ctx.globalAlpha = 0.18;
+    for (let i=0;i<70;i++){
+      const x = (i * 97 + (t * 50)) % W;
+      const y = (i * 53 + (t * 20)) % H;
+      ctx.beginPath(); ctx.arc(x,y,1.2*(W/900),0,Math.PI*2); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    // pelaaja
+    ctx.save();
+    ctx.translate(player.x, player.y);
+    ctx.globalAlpha = 0.25;
+    ctx.beginPath(); ctx.arc(0,0,player.r + 10*(W/900),0,Math.PI*2); ctx.fill();
+    ctx.globalAlpha = 1;
+    ctx.beginPath(); ctx.arc(0,0,player.r,0,Math.PI*2); ctx.fill();
+
+    // silmä suuntaan
+    const {vx, vy} = getInputVector();
+    ctx.globalCompositeOperation = "destination-out";
+    ctx.beginPath(); ctx.arc(vx*6*(W/900), vy*6*(W/900), 6*(W/900), 0, Math.PI*2); ctx.fill();
+    ctx.globalCompositeOperation = "source-over";
+    ctx.restore();
+
+    // liput
+    for (const h of hazards) {
+      const height = h.size;
+      const width  = h.size * 1.6;
+      ctx.drawImage(flagImg, h.x - width/2, h.y - height/2, width, height);
+    }
+
+    // overlayt
+    if (paused && !dead) {
+      ctx.fillStyle = "rgba(0,0,0,0.55)";
+      ctx.fillRect(0,0,W,H);
+      ctx.fillStyle = "#e7eef7";
+      ctx.textAlign = "center";
+      ctx.font = `bold ${Math.round(42*(W/900))}px system-ui`;
+      ctx.fillText("TAUKO", W/2, H/2);
+      ctx.font = `${Math.round(16*(W/900))}px system-ui`;
+      ctx.fillText("Paina Tauko/Jatka", W/2, H/2 + 30*(W/900));
+    }
+
+    if (dead) {
+      ctx.fillStyle = "rgba(0,0,0,0.75)";
+      ctx.fillRect(0,0,W,H);
+      ctx.fillStyle = "#e7eef7";
+      ctx.textAlign = "center";
+      ctx.font = `bold ${Math.round(46*(W/900))}px system-ui`;
+      ctx.fillText("GAME OVER", W/2, H/2 - 24*(W/900));
+      ctx.font = `${Math.round(18*(W/900))}px system-ui`;
+      ctx.fillText("Paina Uudestaan", W/2, H/2 + 20*(W/900));
+      ctx.fillText(`Pisteet: ${Math.floor(score)}  •  Paras: ${best}`, W/2, H/2 + 50*(W/900));
+    }
+  }
+
+  // Estä sivun “pomppiminen” nuolilla / kosketuksella
+  document.addEventListener("touchmove", (e) => e.preventDefault(), { passive: false });
+
+  // Loop
+  let last = performance.now();
+  function loop(now){
+    const dt = Math.min(0.033, (now-last)/1000);
+    last = now;
+    update(dt);
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  updateStickRect();
+  reset();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
